@@ -201,6 +201,8 @@ struct InitOutput {
     config_path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vault_templates: Option<Vec<String>>,
 }
 
 struct InitArgs {
@@ -585,6 +587,13 @@ fn cmd_init_interactive(config: Option<PathBuf>, vault_dir: Option<String>, forc
 
     cliclack::outro(format!("Config saved to {}", config_path.to_string_lossy())).ok();
 
+    if let Some(ref vault) = vault_dir_final {
+        let written = write_vault_templates(vault);
+        if !written.is_empty() {
+            cliclack::log::info(format!("Vault templates: {}", written.join(", "))).ok();
+        }
+    }
+
     println!();
     println!("  Next steps:");
     println!("    $ matcha status        # verify vault access");
@@ -641,16 +650,26 @@ fn cmd_init(args: InitArgs, json: bool) {
         process::exit(1);
     }
 
+    let vault_templates = resolved_vault
+        .as_ref()
+        .map(|vault| write_vault_templates(vault));
+
     let output = InitOutput {
         status: "written".to_string(),
         config_path: config_path_text,
         error: None,
+        vault_templates,
     };
     if json {
         println!("{}", serde_json::to_string_pretty(&output).unwrap());
     } else {
         println!("matcha init: OK");
         println!("config: {}", output.config_path);
+        if let Some(ref templates) = output.vault_templates {
+            if !templates.is_empty() {
+                println!("vault templates: {}", templates.join(", "));
+            }
+        }
     }
 }
 
@@ -659,6 +678,7 @@ fn print_init_error(json: bool, config_path: &str, error: &str) {
         status: "error".to_string(),
         config_path: config_path.to_string(),
         error: Some(error.to_string()),
+        vault_templates: None,
     };
     if json {
         println!("{}", serde_json::to_string_pretty(&output).unwrap());
@@ -667,6 +687,27 @@ fn print_init_error(json: bool, config_path: &str, error: &str) {
         println!("config: {}", config_path);
         println!("{}", error);
     }
+}
+
+const TEMPLATES: &[(&str, &str)] = &[
+    ("SCHEMA.md", include_str!("../templates/SCHEMA.md")),
+    ("AGENTS.md", include_str!("../templates/AGENTS.md")),
+    ("GLOSSARY.md", include_str!("../templates/GLOSSARY.md")),
+];
+
+fn write_vault_templates(vault_dir: &str) -> Vec<String> {
+    let vault = Path::new(vault_dir);
+    if !vault.is_dir() {
+        return vec![];
+    }
+    let mut written = vec![];
+    for (name, content) in TEMPLATES {
+        let path = vault.join(name);
+        if !path.exists() && std::fs::write(&path, content).is_ok() {
+            written.push(name.to_string());
+        }
+    }
+    written
 }
 
 fn render_init_config(args: &InitArgs, vault_dir: Option<&str>) -> String {

@@ -34,6 +34,8 @@ pub enum CompileError {
     NoVault,
     #[error("vault path does not exist: {0}")]
     MissingVault(String),
+    #[error("vault is missing required file: {0}; run `matcha init` to create it")]
+    MissingVaultFile(String),
     #[error("model is not configured; run `matcha init --model <name>` or set MATCHA_MODEL_NAME")]
     NoModelConfig,
     #[error("agent failed: {0}")]
@@ -282,6 +284,9 @@ struct ModelConfig {
 
 struct PiCompileAgent {
     config: ModelConfig,
+    schema: String,
+    glossary: String,
+    agents: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -338,6 +343,16 @@ fn compile_vault_with_agent(
     if !vault_path.is_dir() {
         return Err(CompileError::MissingVault(vault_dir.to_string()));
     }
+
+    for file in &["SCHEMA.md", "GLOSSARY.md", "AGENTS.md"] {
+        if !vault_path.join(file).is_file() {
+            return Err(CompileError::MissingVaultFile(file.to_string()));
+        }
+    }
+
+    let schema_content = fs::read_to_string(vault_path.join("SCHEMA.md"))?;
+    let glossary_content = fs::read_to_string(vault_path.join("GLOSSARY.md"))?;
+    let agents_content = fs::read_to_string(vault_path.join("AGENTS.md"))?;
 
     // Resolve model config early so we can report it (but don't fail if
     // in dry-run mode where the model is not needed).
@@ -479,7 +494,7 @@ fn compile_vault_with_agent(
                 agent.compile_project(&context, now, options.debug, reporter.clone())?
             } else {
                 if pi_agent.is_none() {
-                    pi_agent = Some(PiCompileAgent::from_env()?);
+                    pi_agent = Some(PiCompileAgent::from_env(schema_content.clone(), glossary_content.clone(), agents_content.clone())?);
                 }
                 report(
                     &reporter,
@@ -661,9 +676,9 @@ fn file_value(value: Option<&str>) -> Option<String> {
 }
 
 impl PiCompileAgent {
-    fn from_env() -> Result<Self, CompileError> {
+    fn from_env(schema: String, glossary: String, agents: String) -> Result<Self, CompileError> {
         let config = ModelConfig::from_env()?;
-        Ok(Self { config })
+        Ok(Self { config, schema, glossary, agents })
     }
 }
 
@@ -701,7 +716,7 @@ impl PiCompileAgent {
             )),
         ];
 
-        let mut config = AgentConfig::new(self.config.model_descriptor(), compiler_system_prompt())
+        let mut config = AgentConfig::new(self.config.model_descriptor(), compiler_system_prompt(&self.schema, &self.glossary, &self.agents))
             .with_tools(tools)
             .with_max_turns(self.config.max_turns)
             .with_thinking(self.config.thinking);
@@ -1537,8 +1552,8 @@ impl AgentTool for FinishWikiTool {
     }
 }
 
-fn compiler_system_prompt() -> &'static str {
-    r#"You are the Matcha Wiki Compiler agent.
+fn compiler_system_prompt(schema: &str, glossary: &str, agents: &str) -> String {
+    let mut prompt = r#"You are the Matcha Wiki Compiler agent.
 
 Your job is to compile raw captured notes into a durable LLM wiki page.
 
@@ -1561,7 +1576,18 @@ Rules:
 - Use read_raw_note to inspect raw note bodies before extracting knowledge.
 - Use read_existing_wiki before finalizing, so you can merge with existing wiki content.
 - Finish only by calling finish_wiki with the final structured wiki JSON.
-- Do not answer with Markdown as the final result. The host only accepts finish_wiki."#
+- Do not answer with Markdown as the final result. The host only accepts finish_wiki."#.to_string();
+
+    prompt.push_str("\n\n---\n\n## Vault Schema Rules\n\nThe following is the vault's SCHEMA.md. Follow its compile rules, type routing, frontmatter requirements, and writing style when producing wiki output.\n\n");
+    prompt.push_str(schema);
+
+    prompt.push_str("\n\n---\n\n## Terminology Standards\n\nThe following is the vault's GLOSSARY.md. Replace variant forms with canonical terms when producing wiki output.\n\n");
+    prompt.push_str(glossary);
+
+    prompt.push_str("\n\n---\n\n## Agent Workflows\n\nThe following is the vault's AGENTS.md. Follow its compile workflow when producing wiki output.\n\n");
+    prompt.push_str(agents);
+
+    prompt
 }
 
 fn build_project_prompt(context: &ProjectContext) -> String {
@@ -1972,6 +1998,13 @@ mod tests {
         Config::new(Some(vault_dir.to_string()), VaultSource::EnvVar)
     }
 
+    fn setup_vault(tmp: &TempDir) {
+        let vault = tmp.path();
+        fs::write(vault.join("SCHEMA.md"), "# Schema\n\nDefault test schema.\n").unwrap();
+        fs::write(vault.join("GLOSSARY.md"), "# Glossary\n\nDefault test glossary.\n").unwrap();
+        fs::write(vault.join("AGENTS.md"), "# Agents\n\nDefault test agents.\n").unwrap();
+    }
+
     fn stub_agent() -> StubAgent {
         StubAgent {
             output: r#"{
@@ -1989,6 +2022,7 @@ mod tests {
     #[test]
     fn compiles_raw_notes_by_project_with_agent_output() {
         let tmp = TempDir::new().unwrap();
+        setup_vault(&tmp);
         let raw_dir = tmp.path().join("raw").join("matcha");
         fs::create_dir_all(&raw_dir).unwrap();
         fs::write(
@@ -2060,6 +2094,7 @@ Project notes are written under raw project folders.
     #[test]
     fn compile_skips_when_agent_finds_no_durable_knowledge() {
         let tmp = TempDir::new().unwrap();
+        setup_vault(&tmp);
         let raw_dir = tmp.path().join("raw").join("matcha");
         fs::create_dir_all(&raw_dir).unwrap();
         fs::write(raw_dir.join("one.md"), "ok thanks").unwrap();
@@ -2097,6 +2132,7 @@ Project notes are written under raw project folders.
     #[test]
     fn dry_run_does_not_write_or_require_agent() {
         let tmp = TempDir::new().unwrap();
+        setup_vault(&tmp);
         let raw_dir = tmp.path().join("raw").join("inbox");
         fs::create_dir_all(&raw_dir).unwrap();
         fs::write(raw_dir.join("note.md"), "body").unwrap();
@@ -2123,6 +2159,7 @@ Project notes are written under raw project folders.
     #[test]
     fn dry_run_reports_compile_progress() {
         let tmp = TempDir::new().unwrap();
+        setup_vault(&tmp);
         let raw_dir = tmp.path().join("raw").join("matcha");
         fs::create_dir_all(&raw_dir).unwrap();
         fs::write(raw_dir.join("note.md"), "body").unwrap();
@@ -2169,6 +2206,7 @@ Project notes are written under raw project folders.
     #[test]
     fn inbox_notes_with_repeated_tags_are_grouped_as_candidates() {
         let tmp = TempDir::new().unwrap();
+        setup_vault(&tmp);
         let raw_dir = tmp.path().join("raw").join("inbox");
         fs::create_dir_all(&raw_dir).unwrap();
         fs::write(
@@ -2222,6 +2260,7 @@ second body
     #[test]
     fn inbox_notes_matching_existing_wiki_are_grouped_to_that_wiki() {
         let tmp = TempDir::new().unwrap();
+        setup_vault(&tmp);
         let raw_dir = tmp.path().join("raw").join("inbox");
         let wiki_dir = tmp.path().join("wiki");
         fs::create_dir_all(&raw_dir).unwrap();
@@ -2278,6 +2317,7 @@ body
     #[test]
     fn project_filter_compiles_only_one_project() {
         let tmp = TempDir::new().unwrap();
+        setup_vault(&tmp);
         fs::create_dir_all(tmp.path().join("raw").join("matcha")).unwrap();
         fs::create_dir_all(tmp.path().join("raw").join("other")).unwrap();
         fs::write(tmp.path().join("raw/matcha/one.md"), "matcha body").unwrap();
@@ -2309,6 +2349,7 @@ body
     #[test]
     fn unchanged_sources_are_skipped_after_first_compile() {
         let tmp = TempDir::new().unwrap();
+        setup_vault(&tmp);
         let raw_dir = tmp.path().join("raw").join("matcha");
         fs::create_dir_all(&raw_dir).unwrap();
         fs::write(raw_dir.join("one.md"), "stable body").unwrap();
@@ -2345,6 +2386,7 @@ body
     #[test]
     fn invalid_source_index_is_rejected() {
         let tmp = TempDir::new().unwrap();
+        setup_vault(&tmp);
         let raw_dir = tmp.path().join("raw").join("matcha");
         fs::create_dir_all(&raw_dir).unwrap();
         fs::write(raw_dir.join("one.md"), "body").unwrap();
