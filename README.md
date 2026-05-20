@@ -10,6 +10,15 @@
 
 **matcha** is the unified write entry point for an Obsidian vault. It accepts content from any source — supervisor sessions, web clips, Feishu messages, manual notes — formats it with proper frontmatter, and writes it atomically to the correct vault location.
 
+## Install
+
+```bash
+brew tap eggyShrimp/tap
+brew install matcha
+```
+
+Or [build from source](install.md).
+
 ## Role in the system
 
 ```text
