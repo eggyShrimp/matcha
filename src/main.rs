@@ -8,10 +8,9 @@ use chrono::Utc;
 use clap::{ColorChoice, Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 
-use matcha::compiler::{
-    compile_vault, compile_vault_with_progress, model_summary_from_env, CompileOptions,
-    CompileProgressEvent, CompileProgressReporter, ModelSummary, Verbosity,
-};
+use matcha::compiler::compile::{compile_vault, compile_vault_with_progress};
+use matcha::compiler::model_config::{model_summary_from_env, ModelSummary};
+use matcha::compiler::types::{CompileOptions, CompileProgressEvent, CompileProgressReporter, Verbosity};
 use matcha::config::{expand_home, matcha_config_path, Config};
 use matcha::writer::{write_note, WriteInput};
 
@@ -98,6 +97,10 @@ enum Commands {
         /// Compile only one project under raw/<project>.
         #[arg(long)]
         project: Option<String>,
+
+        /// Compile specific files (comma-separated paths relative to vault).
+        #[arg(long, value_delimiter = ',')]
+        files: Vec<String>,
 
         /// Preview compile results without writing wiki files.
         #[arg(long)]
@@ -242,10 +245,11 @@ fn main() {
         Commands::Status { json } => cmd_status(json),
         Commands::Compile {
             project,
+            files,
             dry_run,
             json,
             info_level,
-        } => cmd_compile(project, dry_run, json, info_level),
+        } => cmd_compile(project, files, dry_run, json, info_level),
         Commands::Init {
             config,
             vault_dir,
@@ -825,12 +829,13 @@ fn status_output(config: &Config) -> StatusOutput {
     }
 }
 
-fn cmd_compile(project: Option<String>, dry_run: bool, json: bool, info_level: InfoLevel) {
+fn cmd_compile(project: Option<String>, files: Vec<String>, dry_run: bool, json: bool, info_level: InfoLevel) {
     let verbosity: Verbosity = info_level.into();
 
     let config = Config::from_env();
     let options = CompileOptions {
         project,
+        files,
         dry_run,
         debug: verbosity >= Verbosity::Debug,
     };
@@ -844,6 +849,8 @@ fn cmd_compile(project: Option<String>, dry_run: bool, json: bool, info_level: I
             verbosity,
             vault_dir: PathBuf::from(&vault_dir),
             intro_emitted: std::sync::atomic::AtomicBool::new(false),
+            agent_active: std::sync::atomic::AtomicBool::new(false),
+            spinner_index: std::sync::atomic::AtomicUsize::new(0),
         });
         compile_vault_with_progress(&config, &options, now, reporter)
     };
@@ -882,6 +889,8 @@ struct HumanCompileProgress {
     verbosity: Verbosity,
     vault_dir: PathBuf,
     intro_emitted: std::sync::atomic::AtomicBool,
+    agent_active: std::sync::atomic::AtomicBool,
+    spinner_index: std::sync::atomic::AtomicUsize,
 }
 
 impl HumanCompileProgress {
@@ -981,6 +990,8 @@ impl CompileProgressReporter for HumanCompileProgress {
                 ));
             }
             CompileProgressEvent::AgentStarted { project: _ } => {
+                self.agent_active.store(true, std::sync::atomic::Ordering::Relaxed);
+                self.spinner_index.store(0, std::sync::atomic::Ordering::Relaxed);
                 let _ = cliclack::log::remark("agent working...");
             }
             CompileProgressEvent::AgentTool {
@@ -988,7 +999,10 @@ impl CompileProgressReporter for HumanCompileProgress {
                 tool: _,
                 detail,
             } => {
-                let _ = cliclack::log::remark(format!("  {detail}"));
+                let spinner_frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+                let idx = self.spinner_index.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let frame = spinner_frames[idx % spinner_frames.len()];
+                let _ = cliclack::log::remark(format!("  {frame} {detail}"));
             }
             CompileProgressEvent::GroupPlanned {
                 project,
@@ -1011,6 +1025,19 @@ impl CompileProgressReporter for HumanCompileProgress {
                     "{project}: {count} notes already compiled, skipped"
                 ));
             }
+            CompileProgressEvent::AgentStatus {
+                project: _,
+                status,
+                detail,
+            } => {
+                let icon = match status.as_str() {
+                    "reading" => "📖",
+                    "checking" => "🔍",
+                    "analyzing" => "🧠",
+                    _ => "⚙",
+                };
+                let _ = cliclack::log::remark(format!("  {icon} {status}: {detail}"));
+            }
             CompileProgressEvent::AgentDebug { project, detail } => {
                 let _ = cliclack::log::remark(format!("{project}: {detail}"));
             }
@@ -1024,21 +1051,20 @@ impl CompileProgressReporter for HumanCompileProgress {
                 ));
             }
             CompileProgressEvent::ProjectSkipped {
-                project,
-                output_path,
+                project: _,
+                output_path: _,
             } => {
-                let rel = self.rel_path(&output_path);
-                let _ = cliclack::log::remark(format!(
-                    "{project} \u{2298} {rel} (unchanged)"
-                ));
+                self.agent_active.store(false, std::sync::atomic::Ordering::Relaxed);
+                let _ = cliclack::log::remark("  ⊘ skipped (no durable knowledge)".to_string());
             }
             CompileProgressEvent::ProjectWritten {
-                project,
+                project: _,
                 output_path,
             } => {
+                self.agent_active.store(false, std::sync::atomic::Ordering::Relaxed);
                 let rel = self.rel_path(&output_path);
                 let _ = cliclack::log::success(format!(
-                    "{project} \u{2192} {rel}"
+                    "  ✓ written → {rel}"
                 ));
             }
         }

@@ -1,8 +1,14 @@
-# matcha
+<p align="center">
+  <img src="assets/logo.svg" alt="matcha" width="220" />
+</p>
 
-Vault write gateway and knowledge compiler.
+<p align="center">
+  Vault write gateway and knowledge compiler.
+</p>
 
-matcha is the unified write entry point for an Obsidian vault. It accepts content from any source — supervisor sessions, web clips, Feishu messages, manual notes — formats it with proper frontmatter, and writes it atomically to the correct vault location.
+---
+
+**matcha** is the unified write entry point for an Obsidian vault. It accepts content from any source — supervisor sessions, web clips, Feishu messages, manual notes — formats it with proper frontmatter, and writes it atomically to the correct vault location.
 
 ## Role in the system
 
@@ -78,7 +84,9 @@ Compile all raw notes into `wiki/<project>.md` pages:
 matcha compile
 ```
 
-Human-readable mode shows progress while it runs: scanning raw notes, compiling each project, agent read steps, skips, and writes. `--json` keeps stdout machine-readable and only prints the final JSON result.
+Human-readable mode shows progress while it runs: scanning raw notes, grouping candidates by project/wiki/tag structure, agent read steps, skips, and writes. `--json` keeps stdout machine-readable and only prints the final JSON result. Add `--debug` to print agent turns and tool arguments to stderr while keeping stdout usable.
+
+`compile` is not a general article summarizer. Isolated raw notes that do not match a project, existing wiki page, or stable tag stay in `raw/` until they gain enough structure to become wiki candidates.
 
 `compile` runs a Pi agent. Configure the model before writing wiki pages:
 
@@ -98,6 +106,12 @@ Compile one project and print JSON:
 
 ```bash
 matcha compile --project matcha --json
+```
+
+Debug a compile run:
+
+```bash
+matcha compile --project matcha --debug
 ```
 
 ## Configuration

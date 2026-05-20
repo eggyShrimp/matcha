@@ -9,28 +9,41 @@ This file defines the vault's format conventions. AI agents follow these rules w
 
 ## Frontmatter
 
-### Required fields
+### Raw note frontmatter (raw/)
+
+Raw notes are user-captured content before compilation.
 
 ```yaml
 ---
 tags: [tag1, tag2]
 date: YYYY-MM-DD
+title: Optional Title
+source: https://...
+project: my-project
+type: note
 ---
+
+# Fields after compilation (auto-added by matcha)
+compiled: true
+compiled_hash: "abc123"
+compiled_version: "pi-wiki-v2"
 ```
 
-### Optional fields
+| Field | Required | Description |
+|-------|----------|-------------|
+| tags | Yes | User-assigned tags |
+| date | Yes | Capture date |
+| title | No | Display title (defaults to filename) |
+| source | No | Source URL |
+| project | No | Project name |
+| type | No | Note type |
+| compiled | Auto | Set after compilation |
+| compiled_hash | Auto | Content hash for dedup |
+| compiled_version | Auto | Compiler version |
 
-| Field       | Purpose              | When to use                              |
-| ----------- | -------------------- | ---------------------------------------- |
-| title       | Display title        | When title differs from filename         |
-| aliases     | Alternate names      | Multiple names for the same concept      |
-| source      | Source URL            | When there is an external source         |
-| summary     | One-line summary     | Required for `wiki/` notes (30-80 chars) |
-| type        | concept/entity/topic | Required for `wiki/` notes               |
-| compiled    | Compile date         | Marked after `raw/` is compiled          |
-| compiled_to | Output path          | Points raw note to wiki output           |
+### Wiki note frontmatter (wiki/)
 
-### Wiki note frontmatter
+Wiki pages are compiled, structured knowledge entries.
 
 ```yaml
 ---
@@ -40,8 +53,33 @@ tags: [tag1, tag2]
 date: YYYY-MM-DD
 source: https://...
 summary: One-line summary (30-80 chars)
+compiled_at: 2025-01-15T10:30:00Z
+compiler: pi-wiki-v2
+source_count: 2
 ---
 ```
+
+| Field | Required | Description |
+|-------|----------|-------------|
+| title | Yes | Page title |
+| type | Yes | concept / entity / topic |
+| tags | Yes | Generalized tags (agent-generated) |
+| date | Yes | Original note date |
+| source | No | Source URL if applicable |
+| summary | No | One-line summary (30-80 chars) |
+| compiled_at | Auto | Compilation timestamp |
+| compiler | Auto | Compiler version |
+| source_count | Auto | Number of source notes |
+
+### Key differences
+
+| Aspect | Raw | Wiki |
+|--------|-----|------|
+| tags | User-assigned, project-specific | Agent-generalized, glossary-based |
+| type | Optional | Required (concept/entity/topic) |
+| summary | Optional | Optional (30-80 chars) |
+| project | Optional | Not used |
+| compiled fields | Yes (auto) | No (has compiled_at instead) |
 
 ## Type routing (wiki/ notes)
 

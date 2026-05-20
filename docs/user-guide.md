@@ -202,9 +202,16 @@ matcha 会在写入前过滤常见敏感内容。当前过滤范围包括：
 
 ## 编译 raw 笔记
 
-`matcha compile` 会扫描 `raw/`，按项目归并内容，并生成 `wiki/<project>.md`。这个流程使用 Pi agent：matcha 先收集 raw 元信息，然后 agent 通过工具读取 raw、读取已有 wiki，并调用提交工具交回结构化结果。matcha 校验结果后才写入文件。
+`matcha compile` 会扫描 `raw/`，先根据 vault 里已有的 project、wiki 页面和稳定 tag 做通用分组，再把候选组交给 Pi agent 生成或更新 wiki 页面。这个流程不是按单篇文章总结，而是按知识结构判断是否值得晋升。
 
-compile 不是把 raw 逐条摘要进 wiki。raw 是保真素材，wiki 是长期知识层。只有稳定、可复用、通用化的信息会进入 wiki，例如概念、定义、稳定事实、长期决策、可复用模式和后续值得追踪的问题。临时进度、一次性命令输出、寒暄、短确认、只对原 session 有意义的细节会被跳过。如果某个项目本次没有值得沉淀的内容，compile 会跳过写入。
+compile 不是把 raw 逐条摘要进 wiki。raw 是保真素材，wiki 是长期知识层。只有稳定、可复用、并且能落到 vault 现有知识结构里的信息会进入 wiki，例如概念、定义、稳定事实、长期决策、可复用模式和后续值得追踪的问题。没有 project、没有命中已有 wiki、也没有稳定 tag 的孤立 raw 会先保留在 raw，不启动 agent。
+
+当前内置分组策略是通用的，不按内容题材硬编码排除：
+
+- 优先按明确 project 分组。
+- 没有 project 时，尝试命中已有 wiki 页面的 project、title 或 tag。
+- 没有 wiki 命中时，使用已有 wiki tag 或本次多次出现的稳定 tag 分组。
+- 找不到结构关系的 raw 会跳过本轮编译，后续补充 project/tag 或出现同类 raw 后再进入候选。
 
 模型可以写在 `~/.config/matcha/config.toml` 的 `[model]` 里，也可以用环境变量覆盖。推荐先用 `init` 生成：
 
@@ -259,6 +266,14 @@ matcha compile --project matcha --json
 ```
 
 `--json` 只输出最终 JSON，方便脚本解析；如果需要人看过程，不要加 `--json`。
+
+需要排查 agent 过程时加 `--debug`：
+
+```bash
+matcha compile --project matcha --debug
+```
+
+`--debug` 会把 agent 回合、工具调用参数和工具返回摘要打印到 stderr。它也可以和 `--json` 一起用，此时 stdout 仍只保留最终 JSON。
 
 编译成功后，matcha 会输出每个项目的 raw 数量、写入动作和目标路径。生成的 wiki 页面包含以下部分：
 

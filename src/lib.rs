@@ -11,11 +11,15 @@ pub mod note;
 pub mod redact;
 pub mod writer;
 
-pub use compiler::{
-    compile_vault, compile_vault_with_progress, model_summary_from_config_file,
-    model_summary_from_env, CompileOptions, CompileProgressEvent, CompileProgressReporter,
-    CompileResult,
-};
+pub use compiler::compile::compile_vault;
+pub use compiler::compile::compile_vault_with_progress;
+pub use compiler::model_config::model_summary_from_config_file;
+pub use compiler::model_config::model_summary_from_env;
+pub use compiler::types::CompileOptions;
+pub use compiler::types::CompileProgressEvent;
+pub use compiler::types::CompileProgressReporter;
+pub use compiler::types::CompileResult;
+pub use compiler::model_config::ModelSummary;
 pub use config::{
     load_matcha_config_file, matcha_config_path, resolve_vault_dir, Config, MatchaConfigFile,
     VaultSource,
