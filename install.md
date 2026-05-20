@@ -1,10 +1,19 @@
 # Install
 
-## Prerequisites
+## Homebrew (macOS)
+
+```bash
+brew tap eggyShrimp/tap
+brew install matcha
+```
+
+## Build from Source
+
+### Prerequisites
 
 - Rust toolchain (rustup / cargo)
 
-## Build & Install
+### Build & Install
 
 ```bash
 # Build release binary
