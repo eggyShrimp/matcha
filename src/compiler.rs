@@ -7,17 +7,19 @@ use crate::config::{Config, MatchaConfigFile};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use pi_agent::{run_agent, AgentConfig, AgentTool, AgentToolResult};
+use pi_agent::{run_agent, AgentConfig, AgentEvent, AgentTool, AgentToolResult};
 use pi_ai::{Content, Message, Model, StreamOptions, ThinkingLevel};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
 use thiserror::Error;
 
@@ -44,6 +46,7 @@ pub enum CompileError {
 pub struct CompileOptions {
     pub project: Option<String>,
     pub dry_run: bool,
+    pub debug: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -60,46 +63,128 @@ pub struct ProjectCompileResult {
     pub project: String,
     pub raw_notes: usize,
     pub output_path: PathBuf,
-    pub fingerprint: String,
     pub action: String,
+}
+
+/// Verbosity level for compile progress output.
+///
+/// Each level includes all events from lower levels.
+/// - `Quiet`: only final result summary
+/// - `Normal`: flow skeleton — config, scan, project start/end
+/// - `Verbose`: all detail — agent tool calls, fingerprint checks, wiki structure
+/// - `Debug`: agent-internal events (turn start/end, raw messages)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Verbosity {
+    Quiet = 0,
+    Normal = 1,
+    Verbose = 2,
+    Debug = 3,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompileProgressEvent {
+    /// Normal: resolved config at start of compile.
+    ConfigLoaded {
+        vault_dir: PathBuf,
+        model: String,
+        provider: String,
+    },
+    /// Normal: scan phase started.
     ScanStarted {
         vault_dir: PathBuf,
         project: Option<String>,
     },
+    /// Verbose: raw notes collected from disk.
+    RawNotesCollected {
+        count: usize,
+    },
+    /// Verbose: existing wiki structure scanned.
+    WikiStructureCollected {
+        wiki_pages: usize,
+        known_projects: usize,
+    },
+    /// Normal: scan phase finished with grouping result.
     ScanFinished {
         raw_notes: usize,
         projects: usize,
     },
+    /// Normal: project compile started.
     ProjectStarted {
         project: String,
         index: usize,
         total: usize,
         raw_notes: usize,
     },
+    /// Normal: agent started for project.
     AgentStarted {
         project: String,
     },
+    /// Verbose: agent called a tool.
     AgentTool {
         project: String,
         tool: String,
         detail: String,
     },
+    /// Verbose: group planned as candidate.
+    GroupPlanned {
+        project: String,
+        raw_notes: usize,
+        reason: String,
+    },
+    /// Normal: group skipped (no structure match).
+    GroupSkipped {
+        project: String,
+        raw_notes: usize,
+        reason: String,
+    },
+    /// Verbose: notes skipped because they are already compiled and unchanged.
+    NotesAlreadyCompiled {
+        project: String,
+        count: usize,
+    },
+    /// Debug: raw agent event.
+    AgentDebug {
+        project: String,
+        detail: String,
+    },
+    /// Normal: project planned (dry-run).
     ProjectPlanned {
         project: String,
         output_path: PathBuf,
     },
+    /// Normal: project skipped (unchanged or no knowledge).
     ProjectSkipped {
         project: String,
         output_path: PathBuf,
     },
+    /// Normal: project written.
     ProjectWritten {
         project: String,
         output_path: PathBuf,
     },
+}
+
+impl CompileProgressEvent {
+    /// Returns the minimum verbosity level required to display this event.
+    pub fn verbosity(&self) -> Verbosity {
+        match self {
+            Self::ConfigLoaded { .. } => Verbosity::Normal,
+            Self::ScanStarted { .. } => Verbosity::Normal,
+            Self::RawNotesCollected { .. } => Verbosity::Verbose,
+            Self::WikiStructureCollected { .. } => Verbosity::Verbose,
+            Self::ScanFinished { .. } => Verbosity::Normal,
+            Self::ProjectStarted { .. } => Verbosity::Normal,
+            Self::AgentStarted { .. } => Verbosity::Normal,
+            Self::AgentTool { .. } => Verbosity::Verbose,
+            Self::GroupPlanned { .. } => Verbosity::Verbose,
+            Self::GroupSkipped { .. } => Verbosity::Normal,
+            Self::NotesAlreadyCompiled { .. } => Verbosity::Verbose,
+            Self::AgentDebug { .. } => Verbosity::Debug,
+            Self::ProjectPlanned { .. } => Verbosity::Normal,
+            Self::ProjectSkipped { .. } => Verbosity::Normal,
+            Self::ProjectWritten { .. } => Verbosity::Normal,
+        }
+    }
 }
 
 pub trait CompileProgressReporter: Send + Sync {
@@ -116,6 +201,10 @@ struct RawNote {
     date: Option<String>,
     tags: Vec<String>,
     body: String,
+    explicit_project: bool,
+    compiled: bool,
+    compiled_hash: Option<String>,
+    compiled_version: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -127,16 +216,46 @@ struct Frontmatter {
     project: Option<String>,
     date: Option<String>,
     tags: Option<Vec<String>>,
+    compiled: Option<bool>,
+    compiled_hash: Option<String>,
+    compiled_version: Option<String>,
 }
 
 struct ProjectContext {
     vault_dir: PathBuf,
     project: String,
+    group_key: String,
+    group_reason: String,
     notes: Vec<RawNote>,
+    existing_wiki_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+struct SkippedCompileGroup {
+    project: String,
+    reason: String,
+    notes: Vec<RawNote>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct KnowledgeStructure {
+    wiki_pages: Vec<WikiPageInfo>,
+    projects: BTreeSet<String>,
+    tags: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone)]
+struct WikiPageInfo {
+    path: PathBuf,
+    stem: String,
+    title: String,
+    project: Option<String>,
+    tags: Vec<String>,
 }
 
 struct CompiledPage {
     content: String,
+    used_source_indexes: std::collections::HashSet<usize>,
 }
 
 trait CompileAgent {
@@ -144,7 +263,7 @@ trait CompileAgent {
         &self,
         context: &ProjectContext,
         now: DateTime<Utc>,
-        source_fingerprint: &str,
+        debug: bool,
         reporter: Option<Arc<dyn CompileProgressReporter>>,
     ) -> Result<Option<CompiledPage>, CompileError>;
 }
@@ -220,6 +339,20 @@ fn compile_vault_with_agent(
         return Err(CompileError::MissingVault(vault_dir.to_string()));
     }
 
+    // Resolve model config early so we can report it (but don't fail if
+    // in dry-run mode where the model is not needed).
+    let model_config = ModelConfig::from_env().ok();
+    if let Some(ref mc) = model_config {
+        report(
+            &reporter,
+            CompileProgressEvent::ConfigLoaded {
+                vault_dir: vault_path.to_path_buf(),
+                model: mc.model.clone(),
+                provider: mc.provider.clone(),
+            },
+        );
+    }
+
     report(
         &reporter,
         CompileProgressEvent::ScanStarted {
@@ -229,10 +362,49 @@ fn compile_vault_with_agent(
     );
 
     let raw_dir = vault_path.join("raw");
-    let notes = collect_raw_notes(&raw_dir, options.project.as_deref())?;
-    let raw_notes = notes.len();
-    let groups = group_notes(notes, vault_path);
-    let total_projects = groups.len();
+    let all_notes = collect_raw_notes(&raw_dir, options.project.as_deref())?;
+    let raw_notes = all_notes.len();
+    report(
+        &reporter,
+        CompileProgressEvent::RawNotesCollected { count: raw_notes },
+    );
+
+    let pending_notes: Vec<RawNote> = all_notes
+        .into_iter()
+        .filter(|note| {
+            !(note.compiled
+                && note
+                    .compiled_hash
+                    .as_deref()
+                    .is_some_and(|h| h == hash_body(&note.body))
+                && note
+                    .compiled_version
+                    .as_deref()
+                    .is_some_and(|v| v == COMPILE_AGENT_VERSION))
+        })
+        .collect();
+    let filtered_count = raw_notes - pending_notes.len();
+    if filtered_count > 0 {
+        report(
+            &reporter,
+            CompileProgressEvent::RawNotesCollected {
+                count: filtered_count,
+            },
+        );
+    }
+
+    let structure = collect_knowledge_structure(vault_path)?;
+    report(
+        &reporter,
+        CompileProgressEvent::WikiStructureCollected {
+            wiki_pages: structure.wiki_pages.len(),
+            known_projects: structure.projects.len(),
+        },
+    );
+
+    let (groups, skipped_groups) = group_notes(pending_notes, vault_path, &structure);
+    let total_projects = groups.len() + skipped_groups.len();
+    let total_candidate_groups = groups.len();
 
     report(
         &reporter,
@@ -244,21 +416,51 @@ fn compile_vault_with_agent(
 
     let mut projects = Vec::new();
     let mut written = 0;
-    let mut skipped = 0;
+    let mut skipped = skipped_groups.len();
     let mut pi_agent: Option<PiCompileAgent> = None;
 
-    for (index, context) in groups.into_iter().enumerate() {
-        let fingerprint = source_fingerprint(&context);
+    for skipped_group in skipped_groups {
         let output_path = vault_path
             .join("wiki")
-            .join(format!("{}.md", safe_name(&context.project)));
+            .join(format!("{}.md", safe_name(&skipped_group.project)));
+        report(
+            &reporter,
+            CompileProgressEvent::GroupSkipped {
+                project: skipped_group.project.clone(),
+                raw_notes: skipped_group.notes.len(),
+                reason: skipped_group.reason.clone(),
+            },
+        );
+        projects.push(ProjectCompileResult {
+            project: skipped_group.project,
+            raw_notes: skipped_group.notes.len(),
+            output_path,
+            action: "skipped-no-structure-match".to_string(),
+        });
+    }
+
+    for (index, context) in groups.into_iter().enumerate() {
+        let output_path = context.existing_wiki_path.clone().unwrap_or_else(|| {
+            vault_path
+                .join("wiki")
+                .join(format!("{}.md", safe_name(&context.project)))
+        });
+
+        report(
+            &reporter,
+            CompileProgressEvent::GroupPlanned {
+                project: context.project.clone(),
+                raw_notes: context.notes.len(),
+                reason: context.group_reason.clone(),
+            },
+        );
 
         report(
             &reporter,
             CompileProgressEvent::ProjectStarted {
                 project: context.project.clone(),
                 index: index + 1,
-                total: total_projects,
+                total: total_candidate_groups,
                 raw_notes: context.notes.len(),
             },
         );
@@ -272,21 +474,9 @@ fn compile_vault_with_agent(
                 },
             );
             "planned".to_string()
-        } else if output_path.exists()
-            && existing_source_fingerprint(&output_path).as_deref() == Some(&fingerprint)
-        {
-            skipped += 1;
-            report(
-                &reporter,
-                CompileProgressEvent::ProjectSkipped {
-                    project: context.project.clone(),
-                    output_path: output_path.clone(),
-                },
-            );
-            "skipped".to_string()
         } else {
             let compiled = if let Some(agent) = injected_agent {
-                agent.compile_project(&context, now, &fingerprint, reporter.clone())?
+                agent.compile_project(&context, now, options.debug, reporter.clone())?
             } else {
                 if pi_agent.is_none() {
                     pi_agent = Some(PiCompileAgent::from_env()?);
@@ -300,10 +490,24 @@ fn compile_vault_with_agent(
                 pi_agent
                     .as_ref()
                     .expect("Pi compile agent initialized")
-                    .compile_project(&context, now, &fingerprint, reporter.clone())?
+                    .compile_project(&context, now, options.debug, reporter.clone())?
             };
             if let Some(compiled) = compiled {
                 write_file_atomic(&output_path, &compiled.content)?;
+                for idx in &compiled.used_source_indexes {
+                    if let Some(note) = context.notes.get(idx - 1) {
+                        if let Err(e) = mark_raw_note_compiled(&note.path, &note.body) {
+                            report(
+                                &reporter,
+                                CompileProgressEvent::NotesAlreadyCompiled {
+                                    project: context.project.clone(),
+                                    count: 0,
+                                },
+                            );
+                            let _ = e;
+                        }
+                    }
+                }
                 written += 1;
                 report(
                     &reporter,
@@ -330,7 +534,6 @@ fn compile_vault_with_agent(
             project: context.project,
             raw_notes: context.notes.len(),
             output_path,
-            fingerprint,
             action,
         });
     }
@@ -469,12 +672,12 @@ impl CompileAgent for PiCompileAgent {
         &self,
         context: &ProjectContext,
         now: DateTime<Utc>,
-        source_fingerprint: &str,
+        debug: bool,
         reporter: Option<Arc<dyn CompileProgressReporter>>,
     ) -> Result<Option<CompiledPage>, CompileError> {
         let runtime =
             tokio::runtime::Runtime::new().map_err(|e| CompileError::Agent(e.to_string()))?;
-        runtime.block_on(self.compile_project_async(context, now, source_fingerprint, reporter))
+        runtime.block_on(self.compile_project_async(context, now, debug, reporter))
     }
 }
 
@@ -483,7 +686,7 @@ impl PiCompileAgent {
         &self,
         context: &ProjectContext,
         now: DateTime<Utc>,
-        source_fingerprint: &str,
+        debug: bool,
         reporter: Option<Arc<dyn CompileProgressReporter>>,
     ) -> Result<Option<CompiledPage>, CompileError> {
         let final_output = Arc::new(Mutex::new(None));
@@ -510,13 +713,22 @@ impl PiCompileAgent {
             ..StreamOptions::default()
         };
 
-        let run = run_agent(
+        let (events, debug_task) = if debug {
+            let (tx, task) = debug_event_channel(context.project.clone(), reporter.clone());
+            (Some(tx), Some(task))
+        } else {
+            (None, None)
+        };
+        let run_result = run_agent(
             &config,
             Message::user_text(build_project_prompt(context)),
-            None,
+            events,
         )
-        .await
-        .map_err(|e| CompileError::Agent(e.to_string()))?;
+        .await;
+        if let Some(task) = debug_task {
+            let _ = task.await;
+        }
+        let run = run_result.map_err(|e| CompileError::Agent(e.to_string()))?;
 
         if run.stopped_at_turn_limit {
             return Err(CompileError::Agent(
@@ -565,15 +777,115 @@ impl PiCompileAgent {
             return Ok(None);
         }
 
-        render_compiled_page(
-            context,
-            &output,
-            now,
-            source_fingerprint,
-            &context.vault_dir,
-        )
-        .map(Some)
+        let used_source_indexes = collect_used_source_indexes(&output);
+        render_compiled_page(context, &output, now, &context.vault_dir).map(|page| {
+            Some(CompiledPage {
+                content: page.content,
+                used_source_indexes,
+            })
+        })
     }
+}
+
+fn debug_event_channel(
+    project: String,
+    reporter: Option<Arc<dyn CompileProgressReporter>>,
+) -> (mpsc::UnboundedSender<AgentEvent>, JoinHandle<()>) {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let task = tokio::spawn(async move {
+        while let Some(event) = rx.recv().await {
+            if let Some(detail) = describe_agent_event(event) {
+                report(
+                    &reporter,
+                    CompileProgressEvent::AgentDebug {
+                        project: project.clone(),
+                        detail,
+                    },
+                );
+            }
+        }
+    });
+    (tx, task)
+}
+
+fn describe_agent_event(event: AgentEvent) -> Option<String> {
+    match event {
+        AgentEvent::AgentStart => Some("agent started".to_string()),
+        AgentEvent::AgentEnd { messages } => {
+            Some(format!("agent ended with {} message(s)", messages.len()))
+        }
+        AgentEvent::TurnStart => Some("turn started".to_string()),
+        AgentEvent::TurnEnd => Some("turn ended".to_string()),
+        AgentEvent::AssistantMessage { message } => {
+            Some(format!("assistant message: {}", describe_message(&message)))
+        }
+        AgentEvent::ToolExecutionStart {
+            tool_name, args, ..
+        } => Some(format!(
+            "tool call {tool_name} args={}",
+            compact_debug_json(&args, 800)
+        )),
+        AgentEvent::ToolExecutionEnd {
+            tool_name,
+            is_error,
+            content,
+            ..
+        } => Some(format!(
+            "tool result {tool_name} error={is_error} content={}",
+            compact_debug_content(&content, 400)
+        )),
+        AgentEvent::PermissionDenied { tool_name, reason } => {
+            Some(format!("permission denied for {tool_name}: {reason}"))
+        }
+        AgentEvent::TextDelta { .. } | AgentEvent::ThinkingDelta { .. } => None,
+        AgentEvent::UserMessage { .. } => None,
+    }
+}
+
+fn describe_message(message: &Message) -> String {
+    match message {
+        Message::Assistant(message) => message
+            .content
+            .iter()
+            .map(|content| match content {
+                Content::Text { text } => format!("text={}", compact_debug_text(text, 200)),
+                Content::ToolCall {
+                    name, arguments, ..
+                } => format!("{name}({})", compact_debug_json(arguments, 400)),
+                _ => "non-text content".to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("; "),
+        Message::User { .. } => "user message".to_string(),
+        Message::ToolResult(result) => format!("tool result {}", result.tool_name),
+    }
+}
+
+fn compact_debug_json(value: &Value, max_chars: usize) -> String {
+    let rendered = serde_json::to_string(value).unwrap_or_else(|_| "<invalid-json>".to_string());
+    compact_debug_text(&rendered, max_chars)
+}
+
+fn compact_debug_content(content: &[Content], max_chars: usize) -> String {
+    let rendered = content
+        .iter()
+        .map(|content| match content {
+            Content::Text { text } => text.clone(),
+            Content::ToolCall { name, .. } => format!("tool_call:{name}"),
+            _ => "non-text content".to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(" | ");
+    compact_debug_text(&rendered, max_chars)
+}
+
+fn compact_debug_text(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut compacted = text.chars().take(max_chars).collect::<String>();
+    compacted.push_str("...");
+    compacted
 }
 
 impl ModelConfig {
@@ -682,6 +994,10 @@ fn parse_raw_note(path: &Path, fallback_project: &str, content: &str) -> RawNote
     let parsed = frontmatter
         .and_then(|yaml| serde_yaml::from_str::<Frontmatter>(yaml).ok())
         .unwrap_or_default();
+    let explicit_project = parsed
+        .project
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty());
 
     RawNote {
         path: path.to_path_buf(),
@@ -704,7 +1020,11 @@ fn parse_raw_note(path: &Path, fallback_project: &str, content: &str) -> RawNote
         source: parsed.source.filter(|value| !value.trim().is_empty()),
         date: parsed.date.filter(|value| !value.trim().is_empty()),
         tags: parsed.tags.unwrap_or_default(),
+        compiled: parsed.compiled.unwrap_or(false),
+        compiled_hash: parsed.compiled_hash,
+        compiled_version: parsed.compiled_version,
         body: body.trim().to_string(),
+        explicit_project,
     }
 }
 
@@ -720,20 +1040,198 @@ fn split_frontmatter(content: &str) -> (Option<&str>, &str) {
     (Some(yaml), body)
 }
 
-fn group_notes(notes: Vec<RawNote>, vault_dir: &Path) -> Vec<ProjectContext> {
-    let mut groups: BTreeMap<String, Vec<RawNote>> = BTreeMap::new();
-    for note in notes {
-        groups.entry(note.project.clone()).or_default().push(note);
+fn collect_knowledge_structure(vault_dir: &Path) -> Result<KnowledgeStructure, CompileError> {
+    let wiki_dir = vault_dir.join("wiki");
+    if !wiki_dir.is_dir() {
+        return Ok(KnowledgeStructure::default());
     }
 
-    groups
-        .into_iter()
-        .map(|(project, notes)| ProjectContext {
-            vault_dir: vault_dir.to_path_buf(),
+    let mut paths = Vec::new();
+    collect_markdown_paths(&wiki_dir, &mut paths)?;
+    paths.sort();
+
+    let mut structure = KnowledgeStructure::default();
+    for path in paths {
+        let content = fs::read_to_string(&path)?;
+        let (frontmatter, body) = split_frontmatter(&content);
+        let parsed = frontmatter
+            .and_then(|yaml| serde_yaml::from_str::<Frontmatter>(yaml).ok())
+            .unwrap_or_default();
+        let stem = path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().to_string())
+            .unwrap_or_else(|| "untitled".to_string());
+        let title = parsed
+            .title
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| first_markdown_heading(body).unwrap_or_else(|| stem.clone()));
+        let project = parsed.project.filter(|value| !value.trim().is_empty());
+        let tags = parsed.tags.unwrap_or_default();
+
+        if let Some(project) = &project {
+            structure.projects.insert(normalize_key(project));
+        }
+        for tag in &tags {
+            structure.tags.insert(normalize_key(tag));
+        }
+        structure.wiki_pages.push(WikiPageInfo {
+            path,
+            stem,
+            title,
             project,
-            notes,
-        })
-        .collect()
+            tags,
+        });
+    }
+
+    Ok(structure)
+}
+
+fn first_markdown_heading(body: &str) -> Option<String> {
+    body.lines()
+        .find_map(|line| line.strip_prefix("# "))
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(ToString::to_string)
+}
+
+fn group_notes(
+    notes: Vec<RawNote>,
+    vault_dir: &Path,
+    structure: &KnowledgeStructure,
+) -> (Vec<ProjectContext>, Vec<SkippedCompileGroup>) {
+    let mut raw_tag_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for note in &notes {
+        for tag in &note.tags {
+            *raw_tag_counts.entry(normalize_key(tag)).or_default() += 1;
+        }
+    }
+
+    let mut groups: BTreeMap<String, (String, String, Option<PathBuf>, Vec<RawNote>)> =
+        BTreeMap::new();
+    let mut skipped: Vec<SkippedCompileGroup> = Vec::new();
+
+    for note in notes {
+        match select_group(&note, structure, &raw_tag_counts) {
+            Some(group) => groups
+                .entry(group.key)
+                .or_insert_with(|| {
+                    (
+                        group.project,
+                        group.reason,
+                        group.existing_wiki_path,
+                        Vec::new(),
+                    )
+                })
+                .3
+                .push(note),
+            None => skipped.push(SkippedCompileGroup {
+                project: note.project.clone(),
+                reason: "no matching project, existing wiki, or stable tag".to_string(),
+                notes: vec![note],
+            }),
+        }
+    }
+
+    let contexts = groups
+        .into_iter()
+        .map(
+            |(group_key, (project, group_reason, existing_wiki_path, notes))| ProjectContext {
+                vault_dir: vault_dir.to_path_buf(),
+                project,
+                group_key,
+                group_reason,
+                notes,
+                existing_wiki_path,
+            },
+        )
+        .collect();
+
+    (contexts, skipped)
+}
+
+#[derive(Debug)]
+struct SelectedGroup {
+    key: String,
+    project: String,
+    reason: String,
+    existing_wiki_path: Option<PathBuf>,
+}
+
+fn select_group(
+    note: &RawNote,
+    structure: &KnowledgeStructure,
+    raw_tag_counts: &BTreeMap<String, usize>,
+) -> Option<SelectedGroup> {
+    if note.explicit_project || note.project != "inbox" {
+        return Some(SelectedGroup {
+            key: format!("project:{}", normalize_key(&note.project)),
+            project: note.project.clone(),
+            reason: "matched project".to_string(),
+            existing_wiki_path: None,
+        });
+    }
+
+    if let Some(page) = match_existing_wiki(note, structure) {
+        return Some(SelectedGroup {
+            key: format!("wiki:{}", normalize_key(&page.stem)),
+            project: page.project.clone().unwrap_or_else(|| page.stem.clone()),
+            reason: format!("matched existing wiki {}", page.stem),
+            existing_wiki_path: Some(page.path.clone()),
+        });
+    }
+
+    if let Some(tag) = stable_tag(note, structure, raw_tag_counts) {
+        return Some(SelectedGroup {
+            key: format!("tag:{}", normalize_key(tag)),
+            project: tag.to_string(),
+            reason: format!("matched stable tag {tag}"),
+            existing_wiki_path: None,
+        });
+    }
+
+    None
+}
+
+fn match_existing_wiki<'a>(
+    note: &RawNote,
+    structure: &'a KnowledgeStructure,
+) -> Option<&'a WikiPageInfo> {
+    let note_title = normalize_key(&note.title);
+    let note_tags = note
+        .tags
+        .iter()
+        .map(|tag| normalize_key(tag))
+        .collect::<BTreeSet<_>>();
+
+    structure.wiki_pages.iter().find(|page| {
+        page.project
+            .as_ref()
+            .is_some_and(|project| normalize_key(project) == normalize_key(&note.project))
+            || normalize_key(&page.stem) == note_title
+            || normalize_key(&page.title) == note_title
+            || page
+                .tags
+                .iter()
+                .map(|tag| normalize_key(tag))
+                .any(|tag| note_tags.contains(&tag))
+    })
+}
+
+fn stable_tag<'a>(
+    note: &'a RawNote,
+    structure: &KnowledgeStructure,
+    raw_tag_counts: &BTreeMap<String, usize>,
+) -> Option<&'a str> {
+    note.tags.iter().find_map(|tag| {
+        let normalized = normalize_key(tag);
+        let exists_in_wiki = structure.tags.contains(&normalized);
+        let appears_more_than_once = raw_tag_counts.get(&normalized).copied().unwrap_or(0) > 1;
+        (exists_in_wiki || appears_more_than_once).then_some(tag.as_str())
+    })
+}
+
+fn normalize_key(value: &str) -> String {
+    value.trim().to_lowercase()
 }
 
 fn project_from_path(raw_dir: &Path, path: &Path) -> String {
@@ -900,10 +1398,12 @@ struct ReadExistingWikiTool {
 impl ReadExistingWikiTool {
     fn new(context: &ProjectContext, reporter: Option<Arc<dyn CompileProgressReporter>>) -> Self {
         Self {
-            path: context
-                .vault_dir
-                .join("wiki")
-                .join(format!("{}.md", safe_name(&context.project))),
+            path: context.existing_wiki_path.clone().unwrap_or_else(|| {
+                context
+                    .vault_dir
+                    .join("wiki")
+                    .join(format!("{}.md", safe_name(&context.project)))
+            }),
             project: context.project.clone(),
             reporter,
         }
@@ -1014,6 +1514,11 @@ impl AgentTool for FinishWikiTool {
     }
 
     async fn execute(&self, _tool_call_id: &str, args: Value) -> Result<AgentToolResult, String> {
+        let parsed = serde_json::from_value::<AgentWikiOutput>(args.clone())
+            .map_err(|e| format!("finish_wiki arguments invalid: {e}"))?;
+        validate_agent_output(&parsed)
+            .map_err(|e| format!("finish_wiki arguments invalid: {e}"))?;
+
         let mut output = self.output.lock().map_err(|e| e.to_string())?;
         *output = Some(args);
         report(
@@ -1038,12 +1543,15 @@ fn compiler_system_prompt() -> &'static str {
 Your job is to compile raw captured notes into a durable LLM wiki page.
 
 The wiki is not a transcript archive. It is a long-term knowledge layer for future LLM agents.
+You maintain the vault wiki structure. Do not behave like a general article summarizer.
 
 Rules:
 - Treat raw notes as source-of-truth inputs. Do not modify or invent beyond them.
 - Select only durable, reusable, generalized knowledge for the wiki.
+- The raw notes have already been grouped by project, existing wiki page, or stable tag. Update that knowledge structure; do not create a new topic from isolated source material unless the group clearly supports it.
 - Compile concepts, definitions, stable facts, durable decisions, reusable patterns, constraints, and open questions that future agents should not rediscover.
 - Do not copy every raw item into the wiki. Skip transient status updates, one-off progress logs, greetings, short acknowledgements, purely local command output, and details that are only useful inside the original session.
+- Skip external material when it is only a standalone source summary and does not change the vault's reusable knowledge.
 - If the raw notes contain no durable wiki-worthy knowledge, call finish_wiki with should_write=false, a short skip_reason, and empty extracted sections.
 - Merge duplicates and repeated wording.
 - If a new source contradicts the existing wiki, preserve the disagreement instead of silently replacing one side.
@@ -1058,10 +1566,13 @@ Rules:
 
 fn build_project_prompt(context: &ProjectContext) -> String {
     let mut prompt = String::new();
-    prompt.push_str(&format!("Project: {}\n", context.project));
+    prompt.push_str(&format!("Group: {}\n", context.group_key));
+    prompt.push_str(&format!("Target wiki/project: {}\n", context.project));
+    prompt.push_str(&format!("Grouping reason: {}\n", context.group_reason));
     prompt.push_str(&format!("Raw note count: {}\n\n", context.notes.len()));
-    prompt.push_str("Compile this project into an LLM wiki page only if the raw notes contain durable knowledge worth preserving.\n");
+    prompt.push_str("Compile this group into an LLM wiki page only if the raw notes contain durable knowledge that should update this target knowledge structure.\n");
     prompt.push_str("You have tools to list raw notes, read each raw note, read the existing wiki page, and submit the final wiki.\n");
+    prompt.push_str("Do not summarize isolated source material just because it has general lessons. Skip when the group does not contain knowledge that should be reused by this vault.\n");
     prompt.push_str("The final wiki must preserve source indexes for every extracted item. Prefer fewer, higher-signal items over exhaustive summarization.\n");
     prompt
 }
@@ -1147,7 +1658,6 @@ fn render_compiled_page(
     context: &ProjectContext,
     output: &AgentWikiOutput,
     now: DateTime<Utc>,
-    source_fingerprint: &str,
     vault_dir: &Path,
 ) -> Result<CompiledPage, CompileError> {
     validate_source_indexes(output, context.notes.len())?;
@@ -1162,7 +1672,6 @@ fn render_compiled_page(
     content.push_str(&format!("compiled_at: {}\n", compiled_at));
     content.push_str(&format!("compiler: {}\n", COMPILE_AGENT_VERSION));
     content.push_str(&format!("source_count: {}\n", context.notes.len()));
-    content.push_str(&format!("source_fingerprint: {}\n", source_fingerprint));
     content.push_str("---\n\n");
 
     content.push_str(&format!("# {}\n\n", output.title));
@@ -1193,7 +1702,26 @@ fn render_compiled_page(
         ));
     }
 
-    Ok(CompiledPage { content })
+    Ok(CompiledPage {
+        content,
+        used_source_indexes: std::collections::HashSet::new(),
+    })
+}
+
+fn collect_used_source_indexes(output: &AgentWikiOutput) -> std::collections::HashSet<usize> {
+    let mut indexes = std::collections::HashSet::new();
+    for item in output
+        .decisions
+        .iter()
+        .chain(output.facts.iter())
+        .chain(output.tasks.iter())
+        .chain(output.notes.iter())
+    {
+        for index in &item.source_indexes {
+            indexes.insert(*index);
+        }
+    }
+    indexes
 }
 
 fn validate_source_indexes(
@@ -1252,42 +1780,6 @@ fn render_items(
     content.push('\n');
 }
 
-fn source_fingerprint(context: &ProjectContext) -> String {
-    let mut input = String::new();
-    input.push_str(COMPILE_AGENT_VERSION);
-    input.push('\n');
-    input.push_str(&context.project);
-    input.push('\n');
-    for note in &context.notes {
-        input.push_str(&note.path.to_string_lossy());
-        input.push('\n');
-        input.push_str(&note.title);
-        input.push('\n');
-        input.push_str(&note.note_type);
-        input.push('\n');
-        input.push_str(note.source.as_deref().unwrap_or(""));
-        input.push('\n');
-        input.push_str(note.date.as_deref().unwrap_or(""));
-        input.push('\n');
-        input.push_str(&note.tags.join(","));
-        input.push('\n');
-        input.push_str(&note.body);
-        input.push('\n');
-    }
-    hash_text(&input)
-}
-
-fn existing_source_fingerprint(path: &Path) -> Option<String> {
-    let content = fs::read_to_string(path).ok()?;
-    let (frontmatter, _) = split_frontmatter(&content);
-    let yaml = frontmatter?;
-    let value: serde_yaml::Value = serde_yaml::from_str(yaml).ok()?;
-    value
-        .get("source_fingerprint")
-        .and_then(|value| value.as_str())
-        .map(ToString::to_string)
-}
-
 fn path_relative_to(base: &Path, path: &Path) -> String {
     path.strip_prefix(base)
         .unwrap_or(path)
@@ -1313,6 +1805,66 @@ fn hash_text(text: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(text.as_bytes());
     format!("{:x}", hasher.finalize())
+}
+
+fn hash_body(body: &str) -> String {
+    hash_text(body)
+}
+
+fn mark_raw_note_compiled(path: &Path, body: &str) -> Result<(), CompileError> {
+    let content = fs::read_to_string(path)?;
+    let (frontmatter, fm_body) = split_frontmatter(&content);
+    let compiled_hash = hash_body(body.trim());
+
+    let mut new_content = String::new();
+    if let Some(yaml) = frontmatter {
+        new_content.push_str("---\n");
+
+        let mut has_compiled = false;
+        let mut has_hash = false;
+        let mut has_version = false;
+        for line in yaml.lines() {
+            if line.starts_with("compiled:") {
+                new_content.push_str("compiled: true\n");
+                has_compiled = true;
+            } else if line.starts_with("compiled_hash:") {
+                new_content.push_str(&format!("compiled_hash: \"{}\"\n", compiled_hash));
+                has_hash = true;
+            } else if line.starts_with("compiled_version:") {
+                new_content.push_str(&format!(
+                    "compiled_version: \"{}\"\n",
+                    COMPILE_AGENT_VERSION
+                ));
+                has_version = true;
+            } else {
+                new_content.push_str(line);
+                new_content.push('\n');
+            }
+        }
+        if !has_compiled {
+            new_content.push_str("compiled: true\n");
+        }
+        if !has_hash {
+            new_content.push_str(&format!("compiled_hash: \"{}\"\n", compiled_hash));
+        }
+        if !has_version {
+            new_content.push_str(&format!(
+                "compiled_version: \"{}\"\n",
+                COMPILE_AGENT_VERSION
+            ));
+        }
+
+        new_content.push_str("---\n");
+        new_content.push_str(fm_body);
+    } else {
+        new_content.push_str(&format!(
+            "---\ncompiled: true\ncompiled_hash: \"{}\"\ncompiled_version: \"{}\"\n---\n",
+            compiled_hash, COMPILE_AGENT_VERSION
+        ));
+        new_content.push_str(&content);
+    }
+
+    write_file_atomic(path, &new_content)
 }
 
 fn safe_name(value: &str) -> String {
@@ -1389,25 +1941,30 @@ mod tests {
             &self,
             context: &ProjectContext,
             now: DateTime<Utc>,
-            source_fingerprint: &str,
+            _debug: bool,
             _reporter: Option<Arc<dyn CompileProgressReporter>>,
         ) -> Result<Option<CompiledPage>, CompileError> {
             let output = parse_agent_output(self.output)?;
             if !output.should_write {
                 return Ok(None);
             }
+            let used_source_indexes = collect_used_source_indexes(&output);
             render_compiled_page(
                 context,
                 &output,
                 now,
-                source_fingerprint,
                 context
                     .notes
                     .first()
                     .and_then(|note| note.path.ancestors().nth(3))
                     .unwrap_or_else(|| Path::new("")),
             )
-            .map(Some)
+            .map(|page| {
+                Some(CompiledPage {
+                    content: page.content,
+                    used_source_indexes,
+                })
+            })
         }
     }
 
@@ -1486,7 +2043,7 @@ Project notes are written under raw project folders.
         assert!(!compiled.contains("date: 2026-05-19"));
         assert!(compiled.contains("compiled_at:"));
         assert!(compiled.contains("compiler: pi-wiki-v2"));
-        assert!(compiled.contains("source_fingerprint:"));
+        assert!(!compiled.contains("source_fingerprint:"));
         assert!(compiled.contains("## Decisions"));
         assert!(compiled.contains("Use Rust for the write gateway."));
         assert!(compiled.contains("Sources: [1](raw/matcha/decision.md)"));
@@ -1551,6 +2108,7 @@ Project notes are written under raw project folders.
             &CompileOptions {
                 dry_run: true,
                 project: None,
+                debug: false,
             },
             now,
             None,
@@ -1558,7 +2116,7 @@ Project notes are written under raw project folders.
         )
         .unwrap();
 
-        assert_eq!(result.projects[0].action, "planned");
+        assert_eq!(result.projects[0].action, "skipped-no-structure-match");
         assert!(!tmp.path().join("wiki").join("inbox.md").exists());
     }
 
@@ -1579,6 +2137,7 @@ Project notes are written under raw project folders.
             &CompileOptions {
                 dry_run: true,
                 project: None,
+                debug: false,
             },
             now,
             reporter,
@@ -1586,10 +2145,10 @@ Project notes are written under raw project folders.
         .unwrap();
 
         let events = recorder.events.lock().unwrap();
-        assert!(matches!(
-            events.first(),
-            Some(CompileProgressEvent::ScanStarted { .. })
-        ));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            CompileProgressEvent::ScanStarted { .. }
+        )));
         assert!(events.iter().any(|event| matches!(
             event,
             CompileProgressEvent::ScanFinished {
@@ -1599,8 +2158,121 @@ Project notes are written under raw project folders.
         )));
         assert!(events.iter().any(|event| matches!(
             event,
+            CompileProgressEvent::GroupPlanned { project, .. } if project == "matcha"
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
             CompileProgressEvent::ProjectPlanned { project, .. } if project == "matcha"
         )));
+    }
+
+    #[test]
+    fn inbox_notes_with_repeated_tags_are_grouped_as_candidates() {
+        let tmp = TempDir::new().unwrap();
+        let raw_dir = tmp.path().join("raw").join("inbox");
+        fs::create_dir_all(&raw_dir).unwrap();
+        fs::write(
+            raw_dir.join("one.md"),
+            "\
+---
+title: first
+tags:
+  - llm-wiki
+---
+
+first body
+",
+        )
+        .unwrap();
+        fs::write(
+            raw_dir.join("two.md"),
+            "\
+---
+title: second
+tags:
+  - llm-wiki
+---
+
+second body
+",
+        )
+        .unwrap();
+
+        let config = test_config(tmp.path().to_str().unwrap());
+        let now = Utc.with_ymd_and_hms(2026, 5, 19, 10, 0, 0).unwrap();
+        let result = compile_vault_with_agent(
+            &config,
+            &CompileOptions {
+                dry_run: true,
+                project: None,
+                debug: false,
+            },
+            now,
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(result.projects.len(), 1);
+        assert_eq!(result.projects[0].project, "llm-wiki");
+        assert_eq!(result.projects[0].raw_notes, 2);
+        assert_eq!(result.projects[0].action, "planned");
+    }
+
+    #[test]
+    fn inbox_notes_matching_existing_wiki_are_grouped_to_that_wiki() {
+        let tmp = TempDir::new().unwrap();
+        let raw_dir = tmp.path().join("raw").join("inbox");
+        let wiki_dir = tmp.path().join("wiki");
+        fs::create_dir_all(&raw_dir).unwrap();
+        fs::create_dir_all(&wiki_dir).unwrap();
+        fs::write(
+            wiki_dir.join("llm-wiki.md"),
+            "\
+---
+title: LLM Wiki
+project: knowledge-system
+tags:
+  - llm-wiki
+---
+
+# LLM Wiki
+",
+        )
+        .unwrap();
+        fs::write(
+            raw_dir.join("note.md"),
+            "\
+---
+title: note
+tags:
+  - llm-wiki
+---
+
+body
+",
+        )
+        .unwrap();
+
+        let config = test_config(tmp.path().to_str().unwrap());
+        let now = Utc.with_ymd_and_hms(2026, 5, 19, 10, 0, 0).unwrap();
+        let result = compile_vault_with_agent(
+            &config,
+            &CompileOptions {
+                dry_run: true,
+                project: None,
+                debug: false,
+            },
+            now,
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(result.projects.len(), 1);
+        assert_eq!(result.projects[0].project, "knowledge-system");
+        assert_eq!(result.projects[0].output_path, wiki_dir.join("llm-wiki.md"));
+        assert_eq!(result.projects[0].action, "planned");
     }
 
     #[test]
@@ -1619,6 +2291,7 @@ Project notes are written under raw project folders.
             &CompileOptions {
                 project: Some("matcha".to_string()),
                 dry_run: false,
+                debug: false,
             },
             now,
             Some(&stub_agent()),
@@ -1653,17 +2326,20 @@ Project notes are written under raw project folders.
             None,
         )
         .unwrap();
+
+        let one_content = fs::read_to_string(raw_dir.join("one.md")).unwrap();
+        assert!(one_content.contains("compiled: true"));
+        assert!(one_content.contains("compiled_hash:"));
+        assert!(one_content.contains("compiled_version:"));
+
         let second =
             compile_vault_with_agent(&config, &CompileOptions::default(), second_now, None, None)
                 .unwrap();
 
         assert_eq!(first.written, 1);
         assert_eq!(second.written, 0);
-        assert_eq!(second.skipped, 1);
-        assert_eq!(
-            first.projects[0].fingerprint,
-            second.projects[0].fingerprint
-        );
+        assert_eq!(second.skipped, 0);
+        assert_eq!(second.projects.len(), 0);
     }
 
     #[test]
@@ -1696,6 +2372,31 @@ Project notes are written under raw project folders.
         );
 
         assert!(matches!(result, Err(CompileError::InvalidModelOutput(_))));
+    }
+
+    #[tokio::test]
+    async fn finish_wiki_rejects_invalid_argument_shape_before_terminating() {
+        let output = Arc::new(Mutex::new(None));
+        let tool = FinishWikiTool::new(output.clone(), "matcha".to_string(), None);
+        let result = tool
+            .execute(
+                "call-1",
+                json!({
+                    "should_write": true,
+                    "title": "energy wiki",
+                    "summary": "[\"summary should be an array, not a string\"]",
+                    "decisions": [],
+                    "facts": [],
+                    "tasks": [],
+                    "notes": []
+                }),
+            )
+            .await;
+
+        let error = result.unwrap_err();
+        assert!(error.contains("finish_wiki arguments invalid"));
+        assert!(error.contains("expected a sequence"));
+        assert!(output.lock().unwrap().is_none());
     }
 
     #[test]

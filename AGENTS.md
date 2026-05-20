@@ -30,3 +30,9 @@ This repository contains matcha, the vault write gateway and knowledge compiler 
 - Run `cargo build` after code changes.
 - Run `cargo test` when write logic or note rendering changes.
 - Run `cargo clippy` to check for lint issues.
+
+## Commit Discipline
+
+- Use `.agents/skills/ai-commit-discipline` when preparing commits.
+- Commit messages must include why the change exists, user-visible impact, a summary, verification, AI attribution, and a convention version.
+- The repository includes `.githooks/commit-msg`; set `git config core.hooksPath .githooks` to enforce the check locally.

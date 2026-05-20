@@ -1,0 +1,2 @@
+#!/bin/sh
+python3 ".agents/skills/ai-commit-discipline/scripts/validate_commit_message.py" --scan-staged "$1"

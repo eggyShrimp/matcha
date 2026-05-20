@@ -5,21 +5,63 @@ use std::process;
 use std::sync::Arc;
 
 use chrono::Utc;
-use clap::{Parser, Subcommand};
+use clap::{ColorChoice, Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 
 use matcha::compiler::{
     compile_vault, compile_vault_with_progress, model_summary_from_env, CompileOptions,
-    CompileProgressEvent, CompileProgressReporter, ModelSummary,
+    CompileProgressEvent, CompileProgressReporter, ModelSummary, Verbosity,
 };
 use matcha::config::{expand_home, matcha_config_path, Config};
 use matcha::writer::{write_note, WriteInput};
+
+const MATCHA_LOGO: &str = concat!(
+    "\n",
+    "\x1b[38;2;120;161;86m                 _       _\x1b[0m\n",
+    "\x1b[38;2;120;161;86m _ __ ___   __ _| |_ ___| |__   __ _\x1b[0m\n",
+    "\x1b[38;2;120;161;86m| '_ ` _ \\ / _` | __/ __| '_ \\ / _` |\x1b[0m\n",
+    "\x1b[38;2;120;161;86m| | | | | | (_| | || (__| | | | (_| |\x1b[0m\n",
+    "\x1b[38;2;120;161;86m|_| |_| |_|\\__,_|\\__\\___|_| |_|\\__,_|\x1b[0m\n",
+);
+
+/// Controls how much progress detail `compile` prints to stderr.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum InfoLevel {
+    /// Only final result summary.
+    Quiet,
+    /// Flow skeleton: config, scan, project start/end.
+    Normal,
+    /// Full detail: tool calls, fingerprint checks, wiki structure.
+    Verbose,
+    /// Agent internals: turn-level messages and raw events.
+    Debug,
+}
+
+impl From<InfoLevel> for Verbosity {
+    fn from(level: InfoLevel) -> Self {
+        match level {
+            InfoLevel::Quiet => Verbosity::Quiet,
+            InfoLevel::Normal => Verbosity::Normal,
+            InfoLevel::Verbose => Verbosity::Verbose,
+            InfoLevel::Debug => Verbosity::Debug,
+        }
+    }
+}
 
 #[derive(Parser)]
 #[command(
     name = "matcha",
     version,
-    about = "Vault write gateway and knowledge compiler"
+    about = "Vault write gateway and knowledge compiler",
+    color = ColorChoice::Always,
+    before_long_help = MATCHA_LOGO,
+    long_about = "matcha is a local-first write gateway and knowledge compiler for Obsidian vaults.\n\n\
+        It accepts content from callers, applies redaction and deduplication, writes raw notes into\n\
+        the vault, and can compile durable raw notes into structured wiki pages.\n\n\
+        Quick start:\n\
+        \x20 1. matcha init             # configure vault and model\n\
+        \x20 2. matcha write --meta '{}' # write stdin into raw notes\n\
+        \x20 3. matcha compile          # compile raw notes into wiki pages"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -64,6 +106,10 @@ enum Commands {
         /// Print machine-readable JSON.
         #[arg(long)]
         json: bool,
+
+        /// Progress output level [default: normal].
+        #[arg(long, value_enum, default_value_t = InfoLevel::Normal)]
+        info_level: InfoLevel,
     },
 
     /// Create a Matcha config file interactively, or via flags for scripting.
@@ -196,7 +242,8 @@ fn main() {
             project,
             dry_run,
             json,
-        } => cmd_compile(project, dry_run, json),
+            info_level,
+        } => cmd_compile(project, dry_run, json, info_level),
         Commands::Init {
             config,
             vault_dir,
@@ -737,15 +784,26 @@ fn status_output(config: &Config) -> StatusOutput {
     }
 }
 
-fn cmd_compile(project: Option<String>, dry_run: bool, json: bool) {
+fn cmd_compile(project: Option<String>, dry_run: bool, json: bool, info_level: InfoLevel) {
+    let verbosity: Verbosity = info_level.into();
+
     let config = Config::from_env();
-    let options = CompileOptions { project, dry_run };
+    let options = CompileOptions {
+        project,
+        dry_run,
+        debug: verbosity >= Verbosity::Debug,
+    };
     let now = Utc::now();
 
-    let result = if json {
+    let result = if json && verbosity < Verbosity::Debug {
         compile_vault(&config, &options, now)
     } else {
-        let reporter = Arc::new(HumanCompileProgress);
+        let vault_dir = config.vault_dir.clone().unwrap_or_default();
+        let reporter = Arc::new(HumanCompileProgress {
+            verbosity,
+            vault_dir: PathBuf::from(&vault_dir),
+            intro_emitted: std::sync::atomic::AtomicBool::new(false),
+        });
         compile_vault_with_progress(&config, &options, now, reporter)
     };
 
@@ -754,62 +812,121 @@ fn cmd_compile(project: Option<String>, dry_run: bool, json: bool) {
             if json {
                 println!("{}", serde_json::to_string_pretty(&result).unwrap());
             } else {
-                println!("matcha compile: {}", result.status.to_uppercase());
-                println!("raw notes: {}", result.raw_notes);
-                println!("projects: {}", result.projects.len());
-                println!("written: {}", result.written);
-                println!("skipped: {}", result.skipped);
-                for project in result.projects {
-                    println!(
-                        "- {}: {} raw note(s), {}, {}",
-                        project.project,
-                        project.raw_notes,
-                        project.action,
-                        project.output_path.to_string_lossy()
-                    );
-                }
+                // Final summary via cliclack outro.
+                let summary = format!(
+                    "{} raw notes, {} written, {} skipped",
+                    result.raw_notes, result.written, result.skipped
+                );
+                let _ = cliclack::outro(summary);
             }
         }
         Err(e) => {
-            let output = WriteOutput {
-                status: "error".to_string(),
-                output_path: None,
-                fingerprint: None,
-                error: Some(e.to_string()),
-            };
-            println!("{}", serde_json::to_string_pretty(&output).unwrap());
+            if json {
+                let output = WriteOutput {
+                    status: "error".to_string(),
+                    output_path: None,
+                    fingerprint: None,
+                    error: Some(e.to_string()),
+                };
+                println!("{}", serde_json::to_string_pretty(&output).unwrap());
+            } else {
+                let _ = cliclack::log::error(format!("{e}"));
+            }
             process::exit(1);
         }
     }
 }
 
-struct HumanCompileProgress;
+struct HumanCompileProgress {
+    verbosity: Verbosity,
+    vault_dir: PathBuf,
+    intro_emitted: std::sync::atomic::AtomicBool,
+}
 
 impl HumanCompileProgress {
-    fn line(&self, message: impl AsRef<str>) {
-        eprintln!("{}", message.as_ref());
+    /// Convert an absolute path to a vault-relative display string.
+    fn rel_path(&self, path: &Path) -> String {
+        path.strip_prefix(&self.vault_dir)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .to_string()
+    }
+
+    /// Shorten the vault path for display (use ~ for home).
+    fn short_vault(&self) -> String {
+        let path = self.vault_dir.to_string_lossy();
+        if let Ok(home) = std::env::var("HOME") {
+            if let Some(rest) = path.strip_prefix(&home) {
+                return format!("~{rest}");
+            }
+        }
+        path.to_string()
     }
 }
 
 impl CompileProgressReporter for HumanCompileProgress {
     fn report(&self, event: CompileProgressEvent) {
+        // Filter by verbosity level.
+        if event.verbosity() > self.verbosity {
+            return;
+        }
+
         match event {
-            CompileProgressEvent::ScanStarted { vault_dir, project } => {
+            CompileProgressEvent::ConfigLoaded {
+                vault_dir: _,
+                model,
+                provider,
+            } => {
+                let title = format!(
+                    "matcha compile \u{2500} {model} ({provider}), vault {}",
+                    self.short_vault()
+                );
+                let _ = cliclack::intro(title);
+                self.intro_emitted
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            CompileProgressEvent::ScanStarted {
+                vault_dir: _,
+                project,
+            } => {
+                // Fallback intro if model config was not available.
+                if !self
+                    .intro_emitted
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    let title = format!(
+                        "matcha compile \u{2500} vault {}",
+                        self.short_vault()
+                    );
+                    let _ = cliclack::intro(title);
+                    self.intro_emitted
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 let target = project
                     .as_deref()
-                    .map(|project| format!("project {project}"))
+                    .map(|p| format!("project {p}"))
                     .unwrap_or_else(|| "all projects".to_string());
-                self.line(format!(
-                    "Scanning raw notes in {} ({target})",
-                    vault_dir.to_string_lossy()
+                let _ = cliclack::log::step(format!("Scanning ({target})"));
+            }
+            CompileProgressEvent::RawNotesCollected { count } => {
+                let _ = cliclack::log::remark(format!(
+                    "collected {count} raw note(s) from disk"
+                ));
+            }
+            CompileProgressEvent::WikiStructureCollected {
+                wiki_pages,
+                known_projects,
+            } => {
+                let _ = cliclack::log::remark(format!(
+                    "wiki structure: {wiki_pages} page(s), {known_projects} known project(s)"
                 ));
             }
             CompileProgressEvent::ScanFinished {
                 raw_notes,
                 projects,
             } => {
-                self.line(format!(
-                    "Found {raw_notes} raw note(s) across {projects} project(s)"
+                let _ = cliclack::log::info(format!(
+                    "{raw_notes} raw note(s) across {projects} project(s)"
                 ));
             }
             CompileProgressEvent::ProjectStarted {
@@ -818,45 +935,69 @@ impl CompileProgressReporter for HumanCompileProgress {
                 total,
                 raw_notes,
             } => {
-                self.line(format!(
-                    "[{index}/{total}] Compiling {project} ({raw_notes} raw note(s))"
+                let _ = cliclack::log::step(format!(
+                    "[{index}/{total}] {project} ({raw_notes} note(s))"
                 ));
             }
-            CompileProgressEvent::AgentStarted { project } => {
-                self.line(format!("{project}: starting wiki compiler"));
+            CompileProgressEvent::AgentStarted { project: _ } => {
+                let _ = cliclack::log::remark("agent working...");
             }
             CompileProgressEvent::AgentTool {
-                project,
+                project: _,
                 tool: _,
                 detail,
             } => {
-                self.line(format!("{project}: {detail}"));
+                let _ = cliclack::log::remark(format!("  {detail}"));
+            }
+            CompileProgressEvent::GroupPlanned {
+                project,
+                raw_notes,
+                reason,
+            } => {
+                let _ = cliclack::log::remark(format!(
+                    "{project}: candidate ({raw_notes} note(s), {reason})"
+                ));
+            }
+            CompileProgressEvent::GroupSkipped {
+                project,
+                raw_notes: _,
+                reason,
+            } => {
+                let _ = cliclack::log::warning(format!("{project}: skipped ({reason})"));
+            }
+            CompileProgressEvent::NotesAlreadyCompiled { project, count } => {
+                let _ = cliclack::log::remark(format!(
+                    "{project}: {count} notes already compiled, skipped"
+                ));
+            }
+            CompileProgressEvent::AgentDebug { project, detail } => {
+                let _ = cliclack::log::remark(format!("{project}: {detail}"));
             }
             CompileProgressEvent::ProjectPlanned {
                 project,
                 output_path,
             } => {
-                self.line(format!(
-                    "{project}: planned {}",
-                    output_path.to_string_lossy()
+                let rel = self.rel_path(&output_path);
+                let _ = cliclack::log::info(format!(
+                    "{project} \u{25b6} {rel}"
                 ));
             }
             CompileProgressEvent::ProjectSkipped {
                 project,
                 output_path,
             } => {
-                self.line(format!(
-                    "{project}: skipped unchanged {}",
-                    output_path.to_string_lossy()
+                let rel = self.rel_path(&output_path);
+                let _ = cliclack::log::remark(format!(
+                    "{project} \u{2298} {rel} (unchanged)"
                 ));
             }
             CompileProgressEvent::ProjectWritten {
                 project,
                 output_path,
             } => {
-                self.line(format!(
-                    "{project}: wrote {}",
-                    output_path.to_string_lossy()
+                let rel = self.rel_path(&output_path);
+                let _ = cliclack::log::success(format!(
+                    "{project} \u{2192} {rel}"
                 ));
             }
         }
